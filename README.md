@@ -1,34 +1,60 @@
-# Arranque híbrido Linux/Android para Lanix Ilium Pad E7
+# Arranque híbrido Linux/Android para Lanix Ilium Pad E7 (v2.0)
 
-Imagen de arranque **híbrida** para la **Lanix Ilium Pad E7** (Rockchip RK3126C, Android 8.1 Go) que funciona al estilo **Ventoy**: al encender, busca imágenes Linux **`.img`** en una **microSD FAT32** y, si encuentra una válida, arranca Linux desde ella. Si no hay microSD o no hay imagen válida, arranca **Android de fábrica** sin tocar nada.
+Imagen de arranque **híbrida con menú táctil estilo GRUB** para la **Lanix Ilium Pad E7** (Rockchip RK3126C, Android 8.1 Go, pantalla LVDS 1024×600, táctil `gslX680-d708`).
 
-Así puedes tener Debian en la microSD y volver a Android simplemente quitando la tarjeta o borrando la imagen, **sin reflashear**.
+Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito en C puro sobre `/dev/fb0`) con una cuenta regresiva de **5 segundos** para elegir entre **Linux** o **Android**, sin reflashear.
 
 - **Licencia:** MIT (`LICENSE`)
-- **Versión estable:** [v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0)
+- **Versión estable actual:** [v2.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.0) (anterior: [v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0))
+
+## Capturas del menú táctil (1024×600)
+
+| Linux detectado | Sin imagen Linux | Aviso al tocar Linux sin SO |
+|---|---|---|
+| ![Menú con Linux detectado](screenshots/01_menu_linux_found.png) | ![Menú sin Linux](screenshots/02_menu_no_linux.png) | ![Error sin sistema operativo](screenshots/03_error_no_os_poweroff.png) |
+
+## Novedades en v2.0
+
+- **Menú táctil nativo estilo GRUB (`/bin/bootmenu`):** compilado estáticamente en C99 para ARMv7 sin dependencias externas; dibuja directo en `/dev/fb0` (doble búfer en RAM, soporte dinámico RGB565 y XRGB8888/RGBA8888) y lee el táctil `gslX680` desde `/dev/input/event*` (ignorando acelerómetros `sc7a20`/`gsensor`).
+- **Prioridad 1 — Almacenamiento interno (`userdata` / `f2fs`):** ahora busca primero la imagen Linux en `/sdcard/linux/` (ruta real `/data/media/0/linux/` en `/dev/block/rknand_userdata`, con respaldo en `/data/linux/`).
+- **Prioridad 2 — microSD FAT32 (respaldo):** si no hay imagen en almacenamiento interno, busca en `/linux/` de la microSD FAT32 (o en una partición legacy `DEBIAN_ROOT`), manteniendo compatibilidad total durante la migración.
+- **Cuenta regresiva útil de 5 segundos:**
+  - Si **no tocas la pantalla** en 5 s: arranca **Linux** automáticamente si se detectó una imagen `.img`; si no hay imagen, cae de forma limpia a **Android de fábrica**.
+  - Si tocas **ANDROID**: desmonta `userdata` y microSD limpiamente y arranca **Android de fábrica** de inmediato.
+  - Si tocas **LINUX** y hay imagen válida: arranca **Linux**.
+  - Si tocas **LINUX** y **no se encuentra imagen** (o falla el montaje): muestra la pantalla de aviso **«NO SE ENCONTRO SISTEMA OPERATIVO»** con cuenta regresiva de **3 segundos** y botón manual **APAGAR AHORA**, sincroniza logs y apaga limpiamente la tablet.
+- **Desmontaje limpio de `userdata`:** antes de entregar el control a `/init.android`, desmonta `/mnt_data` (`f2fs`) y `/mnt_sd` y hace `sync` para que Android monte `userdata` sin errores de partición ocupada o sucia.
+- **Guardia de seguridad:** si por cualquier motivo `/dev/fb0` no pudiera abrirse, `bootmenu` sale de inmediato con código `10` para que la tablet nunca se quede trabada.
 
 ## Cómo funciona
 
-1. El `init` original de Android se conserva dentro del ramdisk como `/init.android`, y se sustituye por un script propio (`rd/init`) que corre con un BusyBox estático (`/sbin/busybox_hybrid`).
-2. Espera hasta **~5 segundos** a que aparezca la microSD y busca un sistema de archivos **FAT32/vfat**.
-3. En la microSD busca imágenes en la carpeta **`/linux/`**:
-   - primero `/linux/debian.img`;
-   - si no existe, la primera `*.img` en orden alfabético.
+1. El `init` original de Android se conserva dentro del ramdisk como `/init.android`, y se sustituye por `rd/init` con BusyBox estático (`/sbin/busybox_hybrid`) y el menú táctil (`/bin/bootmenu`).
+2. En **modo cargador** (`androidboot.mode=charger`) no muestra el menú ni espera: pasa directo al cargador de Android.
+3. Busca imágenes Linux (`debian.img` primero; si no existe, la primera `*.img` en orden alfabético) en este orden:
+   - **1. Almacenamiento interno (`userdata`, `f2fs`):** `/sdcard/linux/` en Android (`/data/media/0/linux/` en `/dev/block/rknand_userdata`), y como comprobación secundaria `/data/linux/`.
+   - **2. microSD FAT32:** carpeta `/linux/` en la microSD.
+   - **3. Respaldo legacy:** partición ext4 en microSD con etiqueta `DEBIAN_ROOT` y marcador `/etc/lanix-debian`.
 4. Soporta **imágenes ext4 crudas** (por ejemplo `fs.img`) e **imágenes de disco con tabla MBR** cuya partición empieza en el **LBA 2048** (como `debian_lanix_sd.img`).
-5. Como respaldo, también acepta el modo antiguo: una partición ext4 en la microSD con etiqueta `DEBIAN_ROOT` y el marcador `/etc/lanix-debian`.
-6. Si Linux arranca, la microSD FAT32 queda montada dentro de Linux en `/mnt/sd`.
-7. Si no hay nada arrancable, limpia todos los montajes temporales y **entrega el control al `init` de Android**, que arranca normal.
-8. En **modo cargador** (`androidboot.mode=charger`) no espera nada y pasa directo al cargador de Android.
-9. Guarda el registro de arranque `lanix_boot.log` tanto en la **microSD** como en el **almacenamiento interno** (el anterior queda como `lanix_boot.prev.log`).
+5. Muestra el menú táctil `/bin/bootmenu` (5 segundos):
+   - Código `10` (timeout): arranca Linux si se detectó, o cae a Android.
+   - Código `11` (toque en **LINUX**): arranca Linux; si no existe o falla, muestra `--error-no-os` (3 s + botón **APAGAR AHORA**, código `30`) y apaga limpiamente.
+   - Código `20` (toque en **ANDROID**): desmonta todo limpiamente y arranca Android de fábrica.
+6. Al arrancar Linux:
+   - Si la imagen vive en almacenamiento interno, `userdata` queda montado dentro de Linux en `/mnt/userdata` (para mantener viva la imagen `loop`).
+   - Si la imagen vive en microSD, `userdata` se desmonta limpiamente y la microSD queda montada en `/mnt/sd`.
+7. Guarda el registro `lanix_boot.log` en el **almacenamiento interno** (`/sdcard/lanix_boot.log`) y, si hay microSD FAT32, también en la raíz de la microSD (el anterior queda como `lanix_boot.prev.log`).
 
 ## Contenido del repositorio
 
 ```
-build.py     arma boot_hybrid_lanix.img a partir del boot.img de fábrica
-rd/init      script de arranque híbrido (reemplaza a /init)
+build.py                 arma boot_hybrid_lanix_v2.0.img a partir del boot.img de fábrica
+rd/init                  script de arranque híbrido v2.0 (reemplaza a /init)
+bootmenu/bootmenu.c      menú táctil nativo en C99 (/dev/fb0 + /dev/input/event*)
+bootmenu/Makefile        compilación ARMv7 estática, pruebas unitarias y capturas PNG
+screenshots/             capturas reales 1024x600 renderizadas por bootmenu
 ```
 
-> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y probada está en [Releases](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0).
+> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y verificada está en [Releases v2.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.0).
 
 ## Instalación
 
@@ -41,54 +67,64 @@ rd/init      script de arranque híbrido (reemplaza a /init)
    - Con RKDevTool en la PC (modo Loader): lee la partición `boot` y guárdala como `boot_original.img`.
    - Copia el respaldo a tu PC.
 
-2. **Descarga `boot_hybrid_lanix.img`** desde [Releases v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0) y verifica su SHA-256:
+2. **Descarga `boot_hybrid_lanix_v2.0.img`** desde [Releases v2.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.0) y verifica su SHA-256:
    ```
-   eb56c8bdf6125d8127e181d0cad19de6bb96a864bac4164ae23734c5cfede9eb  boot_hybrid_lanix.img
+   c67bac4b0bf8dc59691737485ee196fce78aaca07ea42af0350b5088dbfe6303  boot_hybrid_lanix_v2.0.img
    ```
 
-3. **Flashea `boot_hybrid_lanix.img` en la partición `boot`:**
-   - Con TWRP: *Install* → *Install Image* → elige `boot_hybrid_lanix.img` → partición **Boot**. O en la terminal de TWRP:
+3. **Flashea `boot_hybrid_lanix_v2.0.img` en la partición `boot`:**
+   - Con TWRP: *Install* → *Install Image* → elige `boot_hybrid_lanix_v2.0.img` → partición **Boot**. O en la terminal de TWRP:
      ```sh
-     dd if=/external_sd/boot_hybrid_lanix.img of=/dev/block/rknand_boot
+     dd if=/external_sd/boot_hybrid_lanix_v2.0.img of=/dev/block/rknand_boot
      ```
    - Con RKDevTool: carga la imagen en la fila **boot** (la partición `boot` empieza en el offset `0x00020000`) y pulsa *Run*.
 
-4. **Prepara la microSD:** formatéala en **FAT32**, crea la carpeta `linux` y copia ahí la imagen Linux, por ejemplo `debian_lanix_sd.img` del repo [lanix-e7-debian (SD)](https://github.com/wImao/lanix-e7-debian):
-   ```
-   microSD (FAT32)/
-   └── linux/
-       └── debian.img      (o debian_lanix_sd.img)
-   ```
-   Inserta la microSD y enciende la tablet: tras unos segundos arrancará Linux. Si quitas la tarjeta (o la carpeta `linux`), arrancará Android.
+4. **Coloca tu imagen Linux (`.img`):**
+   - **Opción recomendada — Almacenamiento interno (Prioridad 1):** desde Android o TWRP, crea la carpeta `linux` en el almacenamiento interno (`/sdcard/linux/`, que corresponde a `/storage/emulated/0/linux/` en Android y `/data/media/0/linux/` en `userdata`) y copia ahí tu imagen:
+     ```
+     Almacenamiento interno (/sdcard/)/
+     └── linux/
+         └── debian.img      (o cualquier *.img)
+     ```
+   - **Opción de respaldo — microSD FAT32 (Prioridad 2):** si no hay imagen en interno, puedes dejarla en la microSD FAT32 dentro de `/linux/`:
+     ```
+     microSD (FAT32)/
+     └── linux/
+         └── debian.img      (o debian_lanix_sd.img)
+     ```
 
 5. **Volver al `boot` original:** flashea tu respaldo `boot_original.img` en la partición `boot` con TWRP o RKDevTool, igual que en el paso 3.
 
-## Compilar
+## Compilar desde fuente
 
-`build.py` necesita, extraídos de **tu propio** `boot.img` de fábrica (no incluidos aquí):
+1. Compila `bootmenu` (requiere `arm-linux-gnueabihf-gcc`):
+   ```sh
+   make -C bootmenu all test screenshots
+   ```
 
-```
-stock/ramdisk.cpio   ramdisk de fábrica desempaquetado (formato cpio newc)
-stock/kernel.bin     kernel de fábrica
-stock/second.bin     recurso Rockchip (DTB + logos)
-../boot.img          boot.img de fábrica (para la cabecera)
-rd/sbin/busybox_hybrid   BusyBox estático ARM
-```
+2. Extrae de **tu propio** `boot.img` de fábrica (no incluidos aquí):
+   ```
+   stock/ramdisk.cpio       ramdisk de fábrica desempaquetado (formato cpio newc)
+   stock/kernel.bin         kernel de fábrica
+   stock/second.bin         recurso Rockchip (DTB + logos)
+   ../boot.img              boot.img de fábrica (para la cabecera)
+   rd/sbin/busybox_hybrid   BusyBox estático ARM
+   ```
 
-Luego:
-
-```sh
-python3 build.py
-```
+3. Arma la imagen híbrida:
+   ```sh
+   python3 build.py
+   ```
 
 ## ⚠️ Advertencias y errores conocidos / por corregir
 
 - **Respalda siempre tu `boot` original antes de flashear.**
-- **Aún no hay menú táctil de selección al arrancar:** el arranque es automático después de la ventana de ~5 s (Linux si hay imagen válida, Android si no).
-- **La microSD debe estar en FAT32:** el kernel de fábrica 4.4.103 no soporta **exFAT**.
-- **La imagen debe ir dentro de la carpeta `linux/`** de la microSD; si la copias en la raíz, no se detecta.
+- **Espacio en almacenamiento interno:** la partición `userdata` (`f2fs`) es compartida con Android; deja al menos ~500 MB libres para que Android y los registros funcionen sin problemas.
+- **Si usas microSD, debe estar en FAT32:** el kernel de fábrica 4.4.103 no soporta **exFAT**.
+- **La imagen debe ir dentro de `/sdcard/linux/` (interno) o `/linux/` (microSD):** si la copias en la raíz, no se detecta.
+- **Pantalla / táctil:** el menú táctil fue diseñado para la pantalla LVDS 1024×600 y el controlador táctil `gslX680-d708` de la Lanix E7; si el táctil no respondiera al encender, la cuenta regresiva de 5 segundos arrancará automáticamente el sistema por defecto para no bloquear el equipo.
 - Si la batería o el puerto microUSB de la tablet fallan durante un flasheo, puede ser necesario recuperar la tablet por modo **Loader/Maskrom** con RKDevTool.
-- Si Linux no arranca, revisa `lanix_boot.log` en la raíz de la microSD o en el almacenamiento interno.
+- Si Linux no arranca, revisa `lanix_boot.log` en `/sdcard/lanix_boot.log` (almacenamiento interno) o en la raíz de la microSD.
 
 ## Proyectos relacionados
 
