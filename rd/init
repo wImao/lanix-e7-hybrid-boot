@@ -1,0 +1,386 @@
+#!/sbin/busybox_hybrid sh
+# Lanix Ilium Pad E7 (RK3126C) - hybrid boot: Linux .img on FAT32 microSD (Ventoy style)
+# or legacy DEBIAN_ROOT partition; otherwise clean fallback to stock Android.
+# Stock Android /init is kept as /init.android and restored before handing off.
+BB=/sbin/busybox_hybrid
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+LOG=/tmp/lanix_boot.log
+LOOPS=""
+LINUX_ROOT=""
+LINUX_DESC=""
+SD_MOUNTED=0
+
+log() {
+    _m="[lanix-hybrid $($BB uptime 2>/dev/null | $BB cut -d' ' -f1)] $*"
+    echo "$_m" >> "$LOG" 2>/dev/null
+    echo "<6>lanix-hybrid: $*" > /dev/kmsg 2>/dev/null
+}
+
+mounted() { $BB grep -q " $1 " /proc/mounts 2>/dev/null; }
+
+is_mounted_dev() { $BB awk -v d="$1" '$1==d{f=1} END{exit !f}' /proc/mounts 2>/dev/null; }
+
+detach_loops() {
+    for l in $LOOPS; do $BB losetup -d "$l" 2>/dev/null; done
+    LOOPS=""
+}
+
+ensure_node() {
+    # $1 = kernel name like mmcblk0p1 ; makes /dev/$1 from sysfs if missing
+    [ -b "/dev/$1" ] && return 0
+    _dn=""
+    if [ -r "/sys/class/block/$1/dev" ]; then
+        _dn=$($BB cat "/sys/class/block/$1/dev")
+    elif [ -r "/sys/block/$1/dev" ]; then
+        _dn=$($BB cat "/sys/block/$1/dev")
+    fi
+    [ -n "$_dn" ] || return 1
+    $BB mkdir -p /dev/block
+    $BB mknod "/dev/$1" b "${_dn%:*}" "${_dn#*:}" 2>/dev/null
+    [ -b "/dev/$1" ]
+}
+
+# If we are re-invoked as ueventd/watchdogd (both are symlinks to /init in the
+# stock ramdisk) or with init options, behave exactly like the stock binary.
+case "${0##*/}" in
+    ueventd|watchdogd)
+        [ -x /init.android ] && exec /init.android "$@" ;;
+esac
+case "$1" in
+    --*) [ -x /init.android ] && exec /init.android "$@" ;;
+esac
+
+# ---------------- early setup ----------------
+$BB mkdir -p /proc /sys /dev /tmp /run
+$BB mount -t proc proc /proc 2>/dev/null
+$BB mount -t tmpfs -o mode=0755 tmpfs /tmp 2>/dev/null
+: > "$LOG" 2>/dev/null
+
+CMDLINE=$($BB cat /proc/cmdline 2>/dev/null)
+
+save_logs() {
+    [ -f "$LOG" ] || return 0
+    if [ $SD_MOUNTED = 1 ] && mounted /mnt_sd; then
+        $BB mount -o remount,rw /mnt_sd 2>/dev/null
+        [ -f /mnt_sd/lanix_boot.log ] && $BB mv -f /mnt_sd/lanix_boot.log /mnt_sd/lanix_boot.prev.log 2>/dev/null
+        $BB cat "$LOG" > /mnt_sd/lanix_boot.log 2>/dev/null && \
+            echo "<6>lanix-hybrid: log saved to SD /lanix_boot.log" > /dev/kmsg 2>/dev/null
+        $BB sync
+    fi
+    $BB mkdir -p /mnt_data
+    for c in rknand_userdata; do ensure_node "$c" >/dev/null 2>&1; done
+    _ud=""
+    for c in /dev/block/rknand_userdata /dev/rknand_userdata; do
+        if [ -b "$c" ]; then _ud="$c"; break; fi
+    done
+    if [ -z "$_ud" ] && [ -r /sys/block/rknand_userdata/dev ]; then
+        _dn=$($BB cat /sys/block/rknand_userdata/dev)
+        $BB mkdir -p /dev/block
+        $BB mknod /dev/block/rknand_userdata b "${_dn%:*}" "${_dn#*:}" 2>/dev/null
+        [ -b /dev/block/rknand_userdata ] && _ud=/dev/block/rknand_userdata
+    fi
+    if [ -n "$_ud" ] && ! is_mounted_dev "$_ud"; then
+        _ok=0
+        $BB mount -t f2fs -o rw "$_ud" /mnt_data 2>/dev/null && _ok=1
+        if [ $_ok = 0 ]; then $BB mount -t ext4 -o rw "$_ud" /mnt_data 2>/dev/null && _ok=1; fi
+        if [ $_ok = 1 ]; then
+            if [ -d /mnt_data/media/0 ]; then _dst=/mnt_data/media/0; else _dst=/mnt_data; fi
+            [ -f "$_dst/lanix_boot.log" ] && $BB mv -f "$_dst/lanix_boot.log" "$_dst/lanix_boot.prev.log" 2>/dev/null
+            if $BB cat "$LOG" > "$_dst/lanix_boot.log" 2>/dev/null; then
+                $BB chmod 0664 "$_dst/lanix_boot.log" 2>/dev/null
+                [ "$_dst" = /mnt_data/media/0 ] && $BB chown 1023:1023 "$_dst/lanix_boot.log" 2>/dev/null
+                [ -f "$_dst/lanix_boot.prev.log" ] && $BB chmod 0664 "$_dst/lanix_boot.prev.log" 2>/dev/null
+                echo "<6>lanix-hybrid: log saved to internal $_dst/lanix_boot.log" > /dev/kmsg 2>/dev/null
+            fi
+            $BB sync
+            $BB umount /mnt_data 2>/dev/null
+        else
+            echo "<3>lanix-hybrid: could not mount userdata $_ud for log" > /dev/kmsg 2>/dev/null
+        fi
+    else
+        echo "<3>lanix-hybrid: userdata not available for log" > /dev/kmsg 2>/dev/null
+    fi
+    $BB rmdir /mnt_data 2>/dev/null
+    $BB sync
+}
+
+hand_off_android() {
+    # Restore the stock Android /init and exec it with NO arguments.
+    # (Never pass "$@" from inside a function: there "$@" holds the function's
+    # own arguments, which is how the reason string leaked into Android init.)
+    if [ -f /init.android ]; then
+        $BB mv -f /init.android /init
+    fi
+    if [ ! -e /init.android ] && [ -x /init ]; then
+        exec /init
+    fi
+    # restore failed: try the saved copy directly
+    exec /init.android
+    # last resort: do not spin the CPU in a PID 1 exit loop
+    while :; do $BB sleep 60 2>/dev/null || sleep 60; done
+}
+
+boot_android() {
+    _reason="$1"
+    log "FALLING BACK TO ANDROID: $_reason"
+    save_logs
+    # if switch_root failed after the SD was moved into /newroot, move it back
+    if mounted /newroot/mnt/sd; then
+        $BB mkdir -p /mnt_sd
+        $BB mount --move /newroot/mnt/sd /mnt_sd 2>/dev/null
+    fi
+    # clean up every temporary mount
+    if mounted /newroot; then
+        $BB umount /newroot 2>/dev/null || $BB umount -l /newroot 2>/dev/null
+    fi
+    detach_loops
+    mounted /mnt_sd && $BB umount /mnt_sd 2>/dev/null
+    mounted /mnt_data && $BB umount /mnt_data 2>/dev/null
+    $BB umount /run 2>/dev/null
+    $BB umount /sys 2>/dev/null
+    $BB umount /dev 2>/dev/null
+    $BB rm -f "$LOG" 2>/dev/null
+    $BB umount /tmp 2>/dev/null
+    $BB umount /proc 2>/dev/null
+    $BB rmdir /mnt_sd /mnt_data /newroot /run /tmp 2>/dev/null
+    # /dev/block and block nodes may have been created by us; stock ramdisk has an empty /dev.
+    # Only touch it if /dev is the ramdisk directory again (not a live devtmpfs).
+    if ! mounted /dev; then
+        $BB rm -rf /dev/block 2>/dev/null
+        $BB rm -f /dev/loop[0-9] /dev/mmcblk[0-9] /dev/mmcblk[0-9]p[0-9]* /dev/rknand_userdata 2>/dev/null
+    fi
+    hand_off_android
+}
+
+# charger mode: behave exactly like stock, no delay
+case " $CMDLINE " in
+    *"androidboot.mode=charger"*|*"androidboot.mode=charge"*|*"bootmode=charger"*)
+        $BB umount /tmp 2>/dev/null
+        $BB umount /proc 2>/dev/null
+        $BB rmdir /run /tmp 2>/dev/null
+        hand_off_android
+        ;;
+esac
+
+$BB mount -t sysfs sysfs /sys 2>/dev/null
+$BB mount -t devtmpfs devtmpfs /dev 2>/dev/null || $BB mount -t tmpfs tmpfs /dev 2>/dev/null
+$BB mount -t tmpfs tmpfs /run 2>/dev/null
+[ -c /dev/kmsg ] || $BB mknod -m 600 /dev/kmsg c 1 11 2>/dev/null
+
+# loop nodes (harmless if devtmpfs already created them)
+i=0
+while [ $i -lt 8 ]; do
+    [ -b /dev/loop$i ] || $BB mknod -m 660 /dev/loop$i b 7 $i 2>/dev/null
+    i=$((i+1))
+done
+
+log "hybrid boot start"
+log "cmdline: $CMDLINE"
+
+# ---------------- helpers ----------------
+le32() {
+    # little-endian u32 at byte offset $2 of file $1 -> decimal
+    $BB dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | $BB hexdump -v -e '1/4 "%u"' 2>/dev/null
+}
+
+try_mount_vfat() {
+    is_mounted_dev "$1" && return 1
+    $BB mount -t vfat -o rw,utf8 "$1" /mnt_sd 2>/dev/null && return 0
+    $BB mount -t vfat -o rw "$1" /mnt_sd 2>/dev/null && return 0
+    $BB mount -t vfat -o ro "$1" /mnt_sd 2>/dev/null && return 0
+    return 1
+}
+
+root_ok() { [ -x /newroot/sbin/init ]; }
+
+free_loop() {
+    _fl=$($BB losetup -f 2>/dev/null)
+    [ -n "$_fl" ] || _fl=/dev/loop0
+    echo "$_fl"
+}
+
+try_img() {
+    _img="$1"
+    log "trying image $_img"
+    # a) raw filesystem image (e.g. fs.img)
+    _l=$(free_loop)
+    if $BB losetup "$_l" "$_img" 2>/dev/null; then
+        LOOPS="$LOOPS $_l"
+        if $BB mount -t ext4 -o rw,noatime "$_l" /newroot 2>/dev/null && root_ok; then
+            log "mounted $_img via $_l as ext4 (raw filesystem image)"
+            LINUX_DESC="$_img (raw ext4 via $_l)"
+            return 0
+        fi
+        mounted /newroot && $BB umount /newroot 2>/dev/null
+        $BB losetup -d "$_l" 2>/dev/null
+    else
+        log "$_img: losetup failed ($_l)"
+    fi
+    # b) partitioned disk image (e.g. debian_lanix_sd.img, MBR)
+    _sig=$($BB dd if="$_img" bs=1 skip=510 count=2 2>/dev/null | $BB hexdump -v -e '2/1 "%02x"')
+    _offs=""
+    if [ "$_sig" = "55aa" ]; then
+        _p=0
+        while [ $_p -lt 4 ]; do
+            _e=$((446 + _p * 16))
+            _type=$($BB dd if="$_img" bs=1 skip=$((_e + 4)) count=1 2>/dev/null | $BB hexdump -v -e '1/1 "%02x"')
+            _lba=$(le32 "$_img" $((_e + 8)))
+            case "$_lba" in ''|*[!0-9]*) _lba=0 ;; esac
+            if [ "$_lba" != "0" ]; then
+                case "$_type" in
+                    00|05|0f|85|ee) ;;
+                    *) _offs="$_offs $((_lba * 512))"; log "$_img: MBR partition $((_p+1)) type 0x$_type starts at LBA $_lba" ;;
+                esac
+            fi
+            _p=$((_p+1))
+        done
+    fi
+    case " $_offs " in *" 1048576 "*) ;; *) _offs="$_offs 1048576" ;; esac
+    for _off in $_offs; do
+        _l=$(free_loop)
+        if $BB losetup -o "$_off" "$_l" "$_img" 2>/dev/null; then
+            LOOPS="$LOOPS $_l"
+            if $BB mount -t ext4 -o rw,noatime "$_l" /newroot 2>/dev/null && root_ok; then
+                log "mounted $_img via $_l offset $_off as ext4 (partitioned image)"
+                LINUX_DESC="$_img (partition offset $_off via $_l)"
+                return 0
+            fi
+            mounted /newroot && $BB umount /newroot 2>/dev/null
+            $BB losetup -d "$_l" 2>/dev/null
+            log "$_img: offset $_off is not a bootable ext4 root"
+        else
+            log "$_img: losetup offset $_off failed"
+        fi
+    done
+    log "$_img: could not mount a Linux root from it"
+    return 1
+}
+
+pick_img() {
+    IMG=""
+    [ -d /mnt_sd/linux ] || return 1
+    if [ -f /mnt_sd/linux/debian.img ]; then IMG=/mnt_sd/linux/debian.img; return 0; fi
+    for f in $($BB ls /mnt_sd/linux 2>/dev/null | $BB sort); do
+        case "$f" in .*) continue ;; esac
+        case "$f" in *.img|*.IMG)
+            [ -f "/mnt_sd/linux/$f" ] && { IMG="/mnt_sd/linux/$f"; return 0; } ;;
+        esac
+    done
+    return 1
+}
+
+boot_linux() {
+    log "BOOTING LINUX from $LINUX_DESC"
+    save_logs
+    # keep the FAT32 SD mounted inside Linux at /mnt/sd (loop backing file lives there)
+    if [ $SD_MOUNTED = 1 ] && mounted /mnt_sd; then
+        $BB mkdir -p /newroot/mnt/sd
+        if ! $BB mount --move /mnt_sd /newroot/mnt/sd 2>/dev/null; then
+            log "WARNING: could not move /mnt_sd into /newroot/mnt/sd"
+        fi
+    fi
+    mounted /mnt_data && $BB umount /mnt_data 2>/dev/null
+    $BB rm -f "$LOG" 2>/dev/null
+    $BB umount /tmp 2>/dev/null
+    $BB mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/run
+    $BB mount --move /dev /newroot/dev 2>/dev/null
+    $BB mount --move /proc /newroot/proc 2>/dev/null
+    $BB mount --move /sys /newroot/sys 2>/dev/null
+    $BB mount --move /run /newroot/run 2>/dev/null
+    exec $BB switch_root /newroot /sbin/init
+    log "switch_root FAILED"
+    return 1
+}
+
+# ---------------- wait for SD (max ~5 s) ----------------
+$BB mkdir -p /mnt_sd /newroot
+n=0
+_seen=""
+while [ $n -lt 10 ]; do
+    $BB mdev -s 2>/dev/null
+    _seen=""
+    for s in /sys/block/mmcblk[0-9]; do [ -e "$s" ] && _seen="$_seen ${s##*/}"; done
+    [ -n "$_seen" ] && break
+    $BB sleep 0.5
+    n=$((n+1))
+done
+# give the partition scan a moment if the disk just appeared
+if [ -n "$_seen" ]; then
+    m=0
+    while [ $m -lt 4 ]; do
+        $BB ls -d /sys/block/mmcblk[0-9]/mmcblk[0-9]p* >/dev/null 2>&1 && break
+        $BB sleep 0.25
+        m=$((m+1))
+    done
+    $BB mdev -s 2>/dev/null
+fi
+log "mmc devices seen:${_seen:- none} (after $n x 0.5 s)"
+
+# ---------------- Ventoy-style: FAT32 SD with /linux/*.img ----------------
+if [ -n "$_seen" ]; then
+    for d in /sys/block/mmcblk[0-9]; do
+        [ -e "$d" ] || continue
+        disk=${d##*/}
+        for p in /sys/block/$disk/${disk}p* /sys/block/$disk; do
+            [ -e "$p" ] || continue
+            pn=${p##*/}
+            ensure_node "$pn" || { log "no device node for $pn"; continue; }
+            log "probing /dev/$pn"
+            if try_mount_vfat "/dev/$pn"; then
+                SD_MOUNTED=1
+                log "mounted /dev/$pn as vfat at /mnt_sd"
+                if pick_img; then
+                    log "selected image $IMG"
+                    $BB ls -l /mnt_sd/linux >> "$LOG" 2>/dev/null
+                    try_img "$IMG" && LINUX_ROOT=img
+                else
+                    log "no /linux/debian.img or /linux/*.img on /dev/$pn"
+                fi
+                break 2
+            fi
+        done
+    done
+    [ $SD_MOUNTED = 0 ] && log "no FAT32/vfat filesystem found on SD"
+fi
+
+if [ "$LINUX_ROOT" = img ]; then
+    boot_linux
+    mounted /newroot && $BB umount /newroot 2>/dev/null
+    detach_loops
+fi
+
+# ---------------- legacy: DEBIAN_ROOT ext4 partition ----------------
+if [ -n "$_seen" ]; then
+    DEV=$($BB findfs LABEL=DEBIAN_ROOT 2>/dev/null)
+    if [ -n "$DEV" ] && [ -b "$DEV" ]; then
+        log "findfs LABEL=DEBIAN_ROOT -> $DEV"
+    else
+        DEV=""
+        for p in /sys/block/mmcblk[0-9]/mmcblk[0-9]p* /sys/block/mmcblk[0-9]; do
+            [ -e "$p" ] || continue
+            pn=${p##*/}
+            ensure_node "$pn" || continue
+            is_mounted_dev "/dev/$pn" && continue
+            $BB mount -t ext4 -o ro "/dev/$pn" /newroot 2>/dev/null || continue
+            if root_ok && [ -f /newroot/etc/lanix-debian ]; then
+                $BB umount /newroot 2>/dev/null
+                DEV="/dev/$pn"
+                break
+            fi
+            $BB umount /newroot 2>/dev/null
+        done
+    fi
+    if [ -n "$DEV" ] && ! is_mounted_dev "$DEV"; then
+        if $BB mount -t ext4 -o rw,noatime "$DEV" /newroot 2>/dev/null && root_ok; then
+            log "legacy DEBIAN_ROOT mounted from $DEV"
+            LINUX_DESC="$DEV (legacy DEBIAN_ROOT partition)"
+            boot_linux
+            mounted /newroot && $BB umount /newroot 2>/dev/null
+        else
+            mounted /newroot && $BB umount /newroot 2>/dev/null
+            log "legacy DEBIAN_ROOT $DEV failed to mount"
+        fi
+    fi
+fi
+
+boot_android "no bootable Linux image or DEBIAN_ROOT found"

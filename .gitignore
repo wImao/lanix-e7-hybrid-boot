@@ -1,0 +1,19 @@
+# Volcados y binarios de fábrica (no se publican)
+stock/
+verify/
+*.img
+*.bin
+*.cpio
+*.cpio.gz
+*.ko
+*.rar
+
+# Binarios del ramdisk
+rd/init.android
+rd/sbin/
+rd/res/
+
+# Paquetes
+*.tar
+*.tar.gz
+*.zip
