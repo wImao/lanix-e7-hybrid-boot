@@ -63,7 +63,7 @@ assert done_bb, 'sbin/mkdosfs anchor not found'
 
 out += emit('TRAILER!!!', 0, b'', 0)
 out += b'\0' * ((512 - len(out) % 512) % 512)
-open('ramdisk_hybrid_v2.1.cpio', 'wb').write(out)
+open('ramdisk_hybrid_v2.5.cpio', 'wb').write(out)
 
 # Verify roundtrip of stock cpio
 chk = b''
@@ -79,8 +79,8 @@ for req in ('init', 'init.android', 'sbin/busybox_hybrid', 'bin', 'bin/bootmenu'
     assert req in new_ents, f'missing {req} in new ramdisk'
 print('verified entries:', {k: (oct(new_ents[k][0]), new_ents[k][1]) for k in ('init', 'init.android', 'sbin/busybox_hybrid', 'bin/bootmenu')})
 
-gz = subprocess.run(['gzip', '-9', '-n', '-c', 'ramdisk_hybrid_v2.1.cpio'], capture_output=True, check=True).stdout
-open('ramdisk_hybrid_v2.1.cpio.gz', 'wb').write(gz)
+gz = subprocess.run(['gzip', '-9', '-n', '-c', 'ramdisk_hybrid_v2.5.cpio'], capture_output=True, check=True).stdout
+open('ramdisk_hybrid_v2.5.cpio.gz', 'wb').write(gz)
 
 stock = open('../boot.img', 'rb').read()
 ps = 2048
@@ -93,7 +93,7 @@ img = bytes(hdr) + pad(k) + pad(gz) + pad(s)
 
 LIMIT = 32 * 1024 * 1024
 assert len(img) <= LIMIT, f'image {len(img)} exceeds 32 MiB boot partition limit'
-out_path = 'boot_hybrid_lanix_v2.1.img'
+out_path = 'boot_hybrid_lanix_v2.5.img'
 open(out_path, 'wb').write(img)
 print('ramdisk gz:', len(gz), 'bytes')
 print('image:', out_path, len(img), 'bytes (%.2f MiB / 32 MiB)' % (len(img) / (1024*1024)))

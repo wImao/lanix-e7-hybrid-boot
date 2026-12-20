@@ -1,5 +1,5 @@
 #!/sbin/busybox_hybrid sh
-# Lanix Ilium Pad E7 (RK3126C) - hybrid boot v2.1:
+# Lanix Ilium Pad E7 (RK3126C) - hybrid boot v2.5_test:
 # Native touch GRUB-style menu (/bin/bootmenu) + Ventoy-style Linux .img search:
 #   Priority 1: Internal storage (/dev/block/rknand_userdata, f2fs -> /sdcard/linux/)
 #   Priority 2: FAT32 microSD (/linux/*.img) or legacy DEBIAN_ROOT ext4 partition
@@ -86,9 +86,117 @@ hand_off_android() {
     while :; do $BB sleep 60 2>/dev/null || sleep 60; done
 }
 
-# charger mode: behave exactly like stock, no delay, no menu
+
+# ========================================================================
+#  v2.5: EXTREME POWER SAVE (bootmenu + offline charger) & BRIGHTNESS
+#  Charging: the RK816 PMIC charges the battery in hardware by itself; nothing
+#  below touches power_supply / charger / USB gadget nodes, so USB charging
+#  stays active exactly as in stock.
+# ========================================================================
+w() { [ -w "$1" ] && echo "$2" > "$1" 2>/dev/null; return 0; }
+
+# Saved user brightness (hardware 16..128). Prints value or nothing.
+BRIGHT_CONF_DATA=/mnt_data/media/0/linux/boot_brightness.conf
+BRIGHT_CONF_SD=/mnt_sd/linux/boot_brightness.conf
+read_saved_brightness() {
+    for _f in "$BRIGHT_CONF_DATA" "$BRIGHT_CONF_SD"; do
+        [ -r "$_f" ] || continue
+        _v=$($BB sed -n 's/^[^0-9]*\([0-9][0-9]*\).*$/\1/p' "$_f" 2>/dev/null | $BB head -n 1)
+        case "$_v" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$_v" -lt 16 ] && _v=16
+        [ "$_v" -gt 128 ] && _v=128
+        echo "$_v"
+        return 0
+    done
+    return 1
+}
+
+set_backlight() {
+    for _b in /sys/class/backlight/*/brightness; do
+        [ -e "$_b" ] || continue
+        w "$_b" "$1"
+    done
+}
+
+# $1 = "menu" (cap backlight unless user saved one) or "charger" (leave backlight alone)
+apply_powersave() {
+    _ps_mode="${1:-menu}"
+    for _p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_min_freq; do
+        w "$_p" 0
+    done
+    for _p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        w "$_p" powersave
+    done
+    for _p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq; do
+        w "$_p" 408000
+    done
+    for _c in 1 2 3; do
+        w "/sys/devices/system/cpu/cpu${_c}/online" 0
+    done
+    for _g in /sys/class/devfreq/*gpu*/governor /sys/class/devfreq/*[mM][aA][lL][iI]*/governor; do
+        w "$_g" powersave
+    done
+    for _g in /sys/class/devfreq/*dmc*/governor /sys/class/devfreq/*dmc*/system_status; do
+        case "$_g" in
+            */system_status) w "$_g" n ;;
+            *)               w "$_g" powersave ;;
+        esac
+    done
+    if [ "$_ps_mode" = "menu" ]; then
+        _sb=$(read_saved_brightness)
+        if [ -n "$_sb" ]; then
+            set_backlight "$_sb"
+        else
+            set_backlight 64
+        fi
+    fi
+    log "powersave($_ps_mode): gov=$($BB cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null) cur=$($BB cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) online=$($BB cat /sys/devices/system/cpu/online 2>/dev/null) bright=$($BB cat /sys/class/backlight/backlight/brightness 2>/dev/null)"
+}
+
+restore_performance() {
+    for _c in 1 2 3; do
+        w "${SYSP}/sys/devices/system/cpu/cpu${_c}/online" 1
+    done
+    for _p in ${SYSP}/sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq; do
+        _mx=$($BB cat "${_p%/*}/cpuinfo_max_freq" 2>/dev/null)
+        [ -n "$_mx" ] && w "$_p" "$_mx"
+    done
+    for _p in ${SYSP}/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        _av=$($BB cat "${_p%/*}/scaling_available_governors" 2>/dev/null)
+        case " $_av " in
+            *" interactive "*) w "$_p" interactive ;;
+            *" ondemand "*)    w "$_p" ondemand ;;
+            *)                 w "$_p" interactive ;;
+        esac
+    done
+    for _g in ${SYSP}/sys/class/devfreq/*gpu*/governor; do
+        w "$_g" simple_ondemand
+    done
+    for _g in ${SYSP}/sys/class/devfreq/*dmc*/governor; do
+        _av=$($BB cat "${_g%/*}/available_governors" 2>/dev/null)
+        case " $_av " in
+            *" dmc_ondemand "*) w "$_g" dmc_ondemand ;;
+            *)                  w "$_g" simple_ondemand ;;
+        esac
+    done
+    log "restore_performance: gov=$($BB cat ${SYSP}/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null) online=$($BB cat ${SYSP}/sys/devices/system/cpu/online 2>/dev/null)"
+}
+
+# Same as restore_performance but after /sys was moved into /newroot/sys (switch_root path)
+restore_performance_newroot() {
+    SYSP=/newroot
+    restore_performance
+    SYSP=
+}
+
+# charger mode: behave exactly like stock, no delay, no menu (but extreme powersave)
 case " $CMDLINE " in
     *"androidboot.mode=charger"*|*"androidboot.mode=charge"*|*"bootmode=charger"*)
+        $BB mount -t sysfs sysfs /sys 2>/dev/null
+        apply_powersave charger
+        $BB umount /sys 2>/dev/null
         $BB umount /tmp 2>/dev/null
         $BB umount /proc 2>/dev/null
         $BB rmdir /run /tmp 2>/dev/null
@@ -114,13 +222,27 @@ $BB mdev -s 2>/dev/null
 $BB mkdir -p /dev/dri 2>/dev/null
 ensure_char_node /dev/dri/card0 /sys/class/drm/card0/dev >/dev/null 2>&1
 ensure_char_node /dev/fb0 /sys/class/graphics/fb0/dev >/dev/null 2>&1
-for _ev in /sys/class/input/event*; do
-    [ -r "$_ev/dev" ] || continue
-    _en=${_ev##*/}
-    ensure_char_node "/dev/input/$_en" "$_ev/dev" >/dev/null 2>&1
+# Wait briefly (up to ~1.5 s) for late-probing gslX680 touch input device
+_tw=0
+_got_gsl=0
+while [ $_tw -lt 15 ]; do
+    $BB mdev -s 2>/dev/null
+    for _ev in /sys/class/input/event*; do
+        [ -r "$_ev/dev" ] || continue
+        _en=${_ev##*/}
+        ensure_char_node "/dev/input/$_en" "$_ev/dev" >/dev/null 2>&1
+        if [ -r "$_ev/device/name" ]; then
+            case "$($BB cat "$_ev/device/name" 2>/dev/null)" in
+                *[Gg][Ss][Ll]*|*[Tt]ouch*) _got_gsl=1 ;;
+            esac
+        fi
+    done
+    [ $_got_gsl = 1 ] && break
+    $BB sleep 0.1 2>/dev/null || $BB sleep 1
+    _tw=$((_tw+1))
 done
 
-log "hybrid boot v2.1 start"
+log "hybrid boot v2.5_test start (touch wait=${_tw}x100ms gsl=${_got_gsl})"
 log "cmdline: $CMDLINE"
 
 # ---------------- logging & cleanup helpers ----------------
@@ -177,12 +299,15 @@ umount_userdata() {
 }
 
 save_logs() {
-    [ -f "$LOG" ] || return 0
+    [ -s "$LOG" ] || return 0
     if [ $SD_MOUNTED = 1 ] && mounted /mnt_sd; then
         $BB mount -o remount,rw /mnt_sd 2>/dev/null
-        [ -f /mnt_sd/lanix_boot.log ] && $BB mv -f /mnt_sd/lanix_boot.log /mnt_sd/lanix_boot.prev.log 2>/dev/null
-        $BB cat "$LOG" > /mnt_sd/lanix_boot.log 2>/dev/null && \
-            echo "<6>lanix-hybrid: log saved to SD /lanix_boot.log" > /dev/kmsg 2>/dev/null
+        [ -s /mnt_sd/lanix_boot.log ] && $BB mv -f /mnt_sd/lanix_boot.log /mnt_sd/lanix_boot.prev.log 2>/dev/null
+        if $BB cp -f "$LOG" /mnt_sd/lanix_boot.log.tmp 2>/dev/null; then
+            $BB sync
+            $BB mv -f /mnt_sd/lanix_boot.log.tmp /mnt_sd/lanix_boot.log 2>/dev/null && \
+                echo "<6>lanix-hybrid: log saved to SD /lanix_boot.log" > /dev/kmsg 2>/dev/null
+        fi
         $BB sync
     fi
 
@@ -194,10 +319,12 @@ save_logs() {
     fi
     if [ $DATA_MOUNTED = 1 ] && mounted /mnt_data; then
         if [ -d /mnt_data/media/0 ]; then _dst=/mnt_data/media/0; else _dst=/mnt_data; fi
-        [ -f "$_dst/lanix_boot.log" ] && $BB mv -f "$_dst/lanix_boot.log" "$_dst/lanix_boot.prev.log" 2>/dev/null
-        if $BB cat "$LOG" > "$_dst/lanix_boot.log" 2>/dev/null; then
-            $BB chmod 0664 "$_dst/lanix_boot.log" 2>/dev/null
-            [ "$_dst" = /mnt_data/media/0 ] && $BB chown 1023:1023 "$_dst/lanix_boot.log" 2>/dev/null
+        [ -s "$_dst/lanix_boot.log" ] && $BB mv -f "$_dst/lanix_boot.log" "$_dst/lanix_boot.prev.log" 2>/dev/null
+        if $BB cp -f "$LOG" "$_dst/lanix_boot.log.tmp" 2>/dev/null; then
+            $BB chmod 0664 "$_dst/lanix_boot.log.tmp" 2>/dev/null
+            [ "$_dst" = /mnt_data/media/0 ] && $BB chown 1023:1023 "$_dst/lanix_boot.log.tmp" 2>/dev/null
+            $BB sync
+            $BB mv -f "$_dst/lanix_boot.log.tmp" "$_dst/lanix_boot.log" 2>/dev/null
             [ -f "$_dst/lanix_boot.prev.log" ] && $BB chmod 0664 "$_dst/lanix_boot.prev.log" 2>/dev/null
             echo "<6>lanix-hybrid: log saved to internal $_dst/lanix_boot.log" > /dev/kmsg 2>/dev/null
         fi
@@ -211,6 +338,7 @@ save_logs() {
 
 boot_android() {
     _reason="$1"
+    restore_performance
     log "FALLING BACK TO ANDROID: $_reason"
     save_logs
     # If switch_root failed after mounts were moved into /newroot, move them back
@@ -249,8 +377,7 @@ boot_android() {
     hand_off_android
 }
 
-poweroff_clean() {
-    log "POWERING OFF cleanly after no-OS warning"
+clean_unmount_all() {
     save_logs
     if mounted /newroot; then
         $BB umount /newroot 2>/dev/null || $BB umount -l /newroot 2>/dev/null
@@ -263,9 +390,29 @@ poweroff_clean() {
     SD_MOUNTED=0
     $BB sync
     $BB sleep 0.2 2>/dev/null
+}
+
+poweroff_clean() {
+    log "POWERING OFF cleanly"
+    clean_unmount_all
+    [ -x /bin/bootmenu ] && /bin/bootmenu --poweroff 2>/dev/null
     $BB poweroff -f 2>/dev/null
     $BB reboot -f -p 2>/dev/null
     echo o > /proc/sysrq-trigger 2>/dev/null
+    while :; do $BB sleep 60 2>/dev/null || sleep 60; done
+}
+
+reboot_clean() {
+    _mode="$1"
+    log "REBOOTING cleanly (mode=${_mode:-normal})"
+    clean_unmount_all
+    case "$_mode" in
+        recovery) [ -x /bin/bootmenu ] && /bin/bootmenu --reboot-recovery 2>/dev/null ;;
+        loader)   [ -x /bin/bootmenu ] && /bin/bootmenu --reboot-loader 2>/dev/null ;;
+        *)        [ -x /bin/bootmenu ] && /bin/bootmenu --reboot-normal 2>/dev/null ;;
+    esac
+    $BB reboot -f 2>/dev/null
+    echo b > /proc/sysrq-trigger 2>/dev/null
     while :; do $BB sleep 60 2>/dev/null || sleep 60; done
 }
 
@@ -399,6 +546,7 @@ boot_linux() {
     $BB mount --move /proc /newroot/proc 2>/dev/null
     $BB mount --move /sys /newroot/sys 2>/dev/null
     $BB mount --move /run /newroot/run 2>/dev/null
+    restore_performance_newroot
     exec $BB switch_root /newroot /sbin/init
     log "switch_root FAILED"
     return 1
@@ -562,6 +710,8 @@ run_bootmenu() {
     return $_bmrc
 }
 
+apply_powersave menu
+
 MENU_RC=10
 if [ -x /bin/bootmenu ]; then
     if [ -n "$LINUX_SRC" ]; then
@@ -580,6 +730,22 @@ case "$MENU_RC" in
     20)
         # User explicitly tapped ANDROID
         boot_android "user selected Android in bootmenu"
+        ;;
+    30)
+        # User tapped APAGAR in power submenu
+        poweroff_clean
+        ;;
+    41)
+        # User tapped RECOVERY (TWRP) in power submenu
+        reboot_clean recovery
+        ;;
+    42)
+        # User tapped MODO LOADER (RKDevTool) in power submenu
+        reboot_clean loader
+        ;;
+    43)
+        # User tapped REINICIAR in power submenu
+        reboot_clean normal
         ;;
     11)
         # User explicitly tapped LINUX
