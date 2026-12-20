@@ -125,6 +125,7 @@ screenshots/             capturas reales 1024x600 renderizadas por bootmenu
 
 ## ⚠️ Advertencias y errores conocidos / por corregir
 
+- **No uses Linux por largos periodos de tiempo desde la microSD:** las escrituras constantes del sistema operativo (logs, caché, paquetes) y los apagones bruscos de la tablet acortan muy rápido la vida útil de la microSD y pueden corromper su tabla de archivos (dejándola ilegible en Windows hasta reformatearla en TWRP o dañándola de forma permanente). Usa la microSD solo para pruebas iniciales o recuperación, y para uso regular mueve la imagen `.img` al almacenamiento interno (`/sdcard/linux/` con `lanix-e7-hybrid-boot` v2.1+).
 - **Respalda siempre tu `boot` original antes de flashear.**
 - **Espacio en almacenamiento interno:** la partición `userdata` (`f2fs`) es compartida con Android; deja al menos ~500 MB libres para que Android y los registros funcionen sin problemas.
 - **Si usas microSD, debe estar en FAT32:** el kernel de fábrica 4.4.103 no soporta **exFAT**.
