@@ -1,5 +1,5 @@
 #!/sbin/busybox_hybrid sh
-# Lanix Ilium Pad E7 (RK3126C) - hybrid boot v2.0:
+# Lanix Ilium Pad E7 (RK3126C) - hybrid boot v2.1:
 # Native touch GRUB-style menu (/bin/bootmenu) + Ventoy-style Linux .img search:
 #   Priority 1: Internal storage (/dev/block/rknand_userdata, f2fs -> /sdcard/linux/)
 #   Priority 2: FAT32 microSD (/linux/*.img) or legacy DEBIAN_ROOT ext4 partition
@@ -110,7 +110,9 @@ done
 
 $BB mdev -s 2>/dev/null
 
-# Ensure framebuffer and touch input nodes exist for /bin/bootmenu
+# Ensure DRM/KMS (/dev/dri/card0), framebuffer (/dev/fb0), and touch input nodes exist for /bin/bootmenu
+$BB mkdir -p /dev/dri 2>/dev/null
+ensure_char_node /dev/dri/card0 /sys/class/drm/card0/dev >/dev/null 2>&1
 ensure_char_node /dev/fb0 /sys/class/graphics/fb0/dev >/dev/null 2>&1
 for _ev in /sys/class/input/event*; do
     [ -r "$_ev/dev" ] || continue
@@ -118,7 +120,7 @@ for _ev in /sys/class/input/event*; do
     ensure_char_node "/dev/input/$_en" "$_ev/dev" >/dev/null 2>&1
 done
 
-log "hybrid boot v2.0 start"
+log "hybrid boot v2.1 start"
 log "cmdline: $CMDLINE"
 
 # ---------------- logging & cleanup helpers ----------------
@@ -241,7 +243,7 @@ boot_android() {
     $BB umount /proc 2>/dev/null
     $BB rmdir /mnt_sd /mnt_data /newroot /run /tmp 2>/dev/null
     if ! mounted /dev; then
-        $BB rm -rf /dev/block /dev/input 2>/dev/null
+        $BB rm -rf /dev/block /dev/input /dev/dri 2>/dev/null
         $BB rm -f /dev/fb0 /dev/loop[0-9] /dev/mmcblk[0-9] /dev/mmcblk[0-9]p[0-9]* /dev/rknand_userdata 2>/dev/null
     fi
     hand_off_android
@@ -546,13 +548,27 @@ fi
 # ========================================================================
 #  TOUCH GRUB-STYLE BOOT MENU (/bin/bootmenu)
 # ========================================================================
+run_bootmenu() {
+    _bmlog=/tmp/bootmenu.log
+    : > "$_bmlog" 2>/dev/null
+    /bin/bootmenu "$@" 2>"$_bmlog"
+    _bmrc=$?
+    if [ -s "$_bmlog" ]; then
+        while IFS= read -r _line; do
+            log "$_line"
+        done < "$_bmlog"
+    fi
+    $BB rm -f "$_bmlog" 2>/dev/null
+    return $_bmrc
+}
+
 MENU_RC=10
 if [ -x /bin/bootmenu ]; then
     if [ -n "$LINUX_SRC" ]; then
-        /bin/bootmenu --linux-found "$LINUX_BADGE"
+        run_bootmenu --linux-found "$LINUX_BADGE"
         MENU_RC=$?
     else
-        /bin/bootmenu --no-linux
+        run_bootmenu --no-linux
         MENU_RC=$?
     fi
 else
@@ -575,7 +591,7 @@ case "$MENU_RC" in
         fi
         # Show "No se encontro sistema operativo" warning (3 s countdown + manual APAGAR AHORA)
         if [ -x /bin/bootmenu ]; then
-            /bin/bootmenu --error-no-os
+            run_bootmenu --error-no-os
         fi
         poweroff_clean
         ;;

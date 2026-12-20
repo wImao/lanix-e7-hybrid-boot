@@ -1,11 +1,11 @@
-# Arranque híbrido Linux/Android para Lanix Ilium Pad E7 (v2.0)
+# Arranque híbrido Linux/Android para Lanix Ilium Pad E7 (v2.1)
 
 Imagen de arranque **híbrida con menú táctil estilo GRUB** para la **Lanix Ilium Pad E7** (Rockchip RK3126C, Android 8.1 Go, pantalla LVDS 1024×600, táctil `gslX680-d708`).
 
-Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito en C puro sobre `/dev/fb0`) con una cuenta regresiva de **5 segundos** para elegir entre **Linux** o **Android**, sin reflashear.
+Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito en C puro sobre **DRM/KMS `/dev/dri/card0`** igual que TWRP v4, con respaldo `/dev/fb0`) con una cuenta regresiva de **5 segundos** para elegir entre **Linux** o **Android**, sin reflashear.
 
 - **Licencia:** MIT (`LICENSE`)
-- **Versión estable actual:** [v2.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.0) (anterior: [v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0))
+- **Versión estable actual:** [v2.1](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.1) (anteriores: [v2.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.0) *(sin interfaz gráfica en hardware)*, [v1.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v1.0))
 
 ## Capturas del menú táctil (1024×600)
 
@@ -13,7 +13,14 @@ Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito
 |---|---|---|
 | ![Menú con Linux detectado](screenshots/01_menu_linux_found.png) | ![Menú sin Linux](screenshots/02_menu_no_linux.png) | ![Error sin sistema operativo](screenshots/03_error_no_os_poweroff.png) |
 
-## Novedades en v2.0
+## Novedades en v2.1
+
+- **Backend DRM/KMS nativo (`/dev/dri/card0`):** en la Rockchip RK3126C (`CONFIG_DRM_ROCKCHIP=y`), el panel LVDS 1024×600 requiere scanout por DRM/KMS (igual que TWRP v4). `bootmenu` ahora usa `/dev/dri/card0` con doble búfer `dumb` XRGB8888 y `DRM_IOCTL_MODE_SETCRTC` como backend principal, con respaldo automático a `/dev/fb0`.
+- **Despertar táctil `gslX680`:** desbloquea `/sys/class/graphics/fb0/blank` (`0`) y enciende el brillo *antes* de tomar DRM master para disparar `gsl_ts_late_resume()` y habilitar la IRQ del táctil.
+- **Liberación limpia de DRM master al salir:** ejecuta `DRM_IOCTL_DROP_MASTER`, libera los búferes `dumb` y cierra `/dev/dri/card0` antes de entregar el control a Android (`hwcomposer`) o Linux (Xorg `modesetting`).
+- **Diagnóstico integrado en `lanix_boot.log`:** `rd/init` captura la salida de diagnóstico de `/bin/bootmenu` (display DRM/fb0, resolución, dispositivo táctil y código de salida) directamente en `lanix_boot.log`.
+
+## Novedades introducidas en v2.0
 
 - **Menú táctil nativo estilo GRUB (`/bin/bootmenu`):** compilado estáticamente en C99 para ARMv7 sin dependencias externas; dibuja directo en `/dev/fb0` (doble búfer en RAM, soporte dinámico RGB565 y XRGB8888/RGBA8888) y lee el táctil `gslX680` desde `/dev/input/event*` (ignorando acelerómetros `sc7a20`/`gsensor`).
 - **Prioridad 1 — Almacenamiento interno (`userdata` / `f2fs`):** ahora busca primero la imagen Linux en `/sdcard/linux/` (ruta real `/data/media/0/linux/` en `/dev/block/rknand_userdata`, con respaldo en `/data/linux/`).
@@ -47,14 +54,14 @@ Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito
 ## Contenido del repositorio
 
 ```
-build.py                 arma boot_hybrid_lanix_v2.0.img a partir del boot.img de fábrica
-rd/init                  script de arranque híbrido v2.0 (reemplaza a /init)
-bootmenu/bootmenu.c      menú táctil nativo en C99 (/dev/fb0 + /dev/input/event*)
+build.py                 arma boot_hybrid_lanix_v2.1.img a partir del boot.img de fábrica
+rd/init                  script de arranque híbrido v2.1 (reemplaza a /init)
+bootmenu/bootmenu.c      menú táctil nativo en C99 (DRM/KMS /dev/dri/card0 + /dev/fb0 + evdev)
 bootmenu/Makefile        compilación ARMv7 estática, pruebas unitarias y capturas PNG
 screenshots/             capturas reales 1024x600 renderizadas por bootmenu
 ```
 
-> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y verificada está en [Releases v2.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.0).
+> Los archivos de fábrica (`boot.img`, kernel, ramdisk original) **no se incluyen** en este repositorio. La imagen ya compilada y verificada está en [Releases v2.1](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.1).
 
 ## Instalación
 
@@ -67,15 +74,15 @@ screenshots/             capturas reales 1024x600 renderizadas por bootmenu
    - Con RKDevTool en la PC (modo Loader): lee la partición `boot` y guárdala como `boot_original.img`.
    - Copia el respaldo a tu PC.
 
-2. **Descarga `boot_hybrid_lanix_v2.0.img`** desde [Releases v2.0](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.0) y verifica su SHA-256:
+2. **Descarga `boot_hybrid_lanix_v2.1.img`** desde [Releases v2.1](https://github.com/wImao/lanix-e7-hybrid-boot/releases/tag/v2.1) y verifica su SHA-256:
    ```
-   c67bac4b0bf8dc59691737485ee196fce78aaca07ea42af0350b5088dbfe6303  boot_hybrid_lanix_v2.0.img
+   06c92fb7b9fa55b85c9f5aa41fec7aef9bb7e51be40bbbcf95299e351e3981b7  boot_hybrid_lanix_v2.1.img
    ```
 
-3. **Flashea `boot_hybrid_lanix_v2.0.img` en la partición `boot`:**
-   - Con TWRP: *Install* → *Install Image* → elige `boot_hybrid_lanix_v2.0.img` → partición **Boot**. O en la terminal de TWRP:
+3. **Flashea `boot_hybrid_lanix_v2.1.img` en la partición `boot`:**
+   - Con TWRP: *Install* → *Install Image* → elige `boot_hybrid_lanix_v2.1.img` → partición **Boot**. O en la terminal de TWRP:
      ```sh
-     dd if=/external_sd/boot_hybrid_lanix_v2.0.img of=/dev/block/rknand_boot
+     dd if=/external_sd/boot_hybrid_lanix_v2.1.img of=/dev/block/rknand_boot
      ```
    - Con RKDevTool: carga la imagen en la fila **boot** (la partición `boot` empieza en el offset `0x00020000`) y pulsa *Run*.
 

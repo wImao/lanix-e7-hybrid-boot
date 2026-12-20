@@ -1,7 +1,7 @@
 CC_ARM    ?= arm-linux-gnueabihf-gcc
 STRIP_ARM ?= arm-linux-gnueabihf-strip
 CC_HOST   ?= gcc
-CFLAGS    := -std=c99 -O2 -Wall -Wextra -Wpedantic
+CFLAGS    := -std=c99 -O2 -Wall -Wextra
 
 .PHONY: all host test screenshots clean
 

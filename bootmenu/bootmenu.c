@@ -1,11 +1,12 @@
 /*
- * bootmenu.c - Native framebuffer + touch GRUB-style boot menu for
- * Lanix Ilium Pad E7 (Rockchip RK3126C, 1024x600 LVDS, gslX680 touch).
+ * bootmenu.c - Native DRM/KMS (/dev/dri/card0) + /dev/fb0 fallback + touch
+ * GRUB-style boot menu for Lanix Ilium Pad E7 (Rockchip RK3126C,
+ * 1024x600 LVDS, gslX680 touch).
  *
  * Pure C99, zero external dependencies, statically compiled for ARMv7.
  *
  * Exit codes:
- *   10 : Main menu timeout (5 s) or /dev/fb0 unavailable -> auto-default
+ *   10 : Main menu timeout (5 s) or display unavailable -> auto-default
  *        (init boots Linux if found, otherwise falls back to stock Android)
  *   11 : User explicitly tapped LINUX
  *   20 : User explicitly tapped ANDROID
@@ -31,6 +32,8 @@
 #include <unistd.h>
 
 #ifndef HOST_PREVIEW
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
 #include <linux/fb.h>
 #include <linux/input.h>
 #endif
@@ -142,7 +145,17 @@ static const uint8_t FONT8X8[95][8] = {
     /* 126 '~' */  {0x6E,0x3B,0x00,0x00,0x00,0x00,0x00,0x00},
 };
 
-/* ---------------- Canvas / Framebuffer abstraction ---------------- */
+/* ---------------- Canvas / Display abstraction ---------------- */
+#ifndef HOST_PREVIEW
+typedef struct {
+    uint32_t handle;
+    uint32_t fb_id;
+    uint32_t pitch;
+    uint64_t size;
+    uint8_t *map;
+} DrmDumbBuf;
+#endif
+
 typedef struct {
     int width;
     int height;
@@ -152,9 +165,21 @@ typedef struct {
     int g_off, g_len;
     int b_off, b_len;
     uint32_t *rgb_buf; /* 0x00RRGGBB double buffer (width * height) */
-    uint8_t  *fb_mem;  /* mmap'd /dev/fb0 (NULL in HOST_PREVIEW) */
+    /* fb0 backend */
+    uint8_t  *fb_mem;
     size_t    fb_size;
     int       fb_fd;
+#ifndef HOST_PREVIEW
+    /* DRM/KMS backend */
+    bool      use_drm;
+    int       drm_fd;
+    uint32_t  drm_conn_id;
+    uint32_t  drm_crtc_id;
+    struct drm_mode_modeinfo drm_mode;
+    DrmDumbBuf drm_bufs[2];
+    int       drm_front;
+    bool      drm_setcrtc_warned;
+#endif
 } Canvas;
 
 typedef struct {
@@ -195,7 +220,6 @@ static MenuLayout compute_layout(int w, int h) {
     return l;
 }
 
-/* Map raw touch coordinate [min_v..max_v] to [0..screen_dim-1] */
 static int map_axis(int raw, int min_v, int max_v, int screen_dim) {
     if (screen_dim <= 1) return 0;
     if (max_v <= min_v) {
@@ -331,7 +355,7 @@ static void render_main_menu(Canvas *c, const MenuConfig *cfg, const MenuLayout 
     int hdr_h = 80;
     fill_rect(c, 0, 0, c->width, hdr_h, COL_HEADER);
     fill_rect(c, 0, hdr_h, c->width, 2, COL_BORDER);
-    draw_text_centered(c, 0, c->width, 28, "LANIX ILIUM PAD E7 - HYBRID BOOT v2.0", 3, COL_TEXT);
+    draw_text_centered(c, 0, c->width, 28, "LANIX ILIUM PAD E7 - HYBRID BOOT v2.1", 3, COL_TEXT);
 
     /* Status badge */
     int badge_x = 92;
@@ -445,7 +469,7 @@ static void render_error_screen(Canvas *c, const MenuLayout *l,
     int hdr_h = 74;
     fill_rect(c, 0, 0, c->width, hdr_h, COL_ERR_HEADER);
     fill_rect(c, 0, hdr_h, c->width, 3, COL_ERR_RED);
-    draw_text_centered(c, 0, c->width, 25, "LANIX ILIUM PAD E7 - HYBRID BOOT v2.0", 3, COL_TEXT);
+    draw_text_centered(c, 0, c->width, 25, "LANIX ILIUM PAD E7 - HYBRID BOOT v2.1", 3, COL_TEXT);
 
     /* Central warning panel */
     int px = 64, py = 96, pw = c->width - 128, ph = 476;
@@ -522,7 +546,6 @@ static int ui_step_touch(TouchUiState *st, const MenuConfig *cfg, const MenuLayo
         st->cur_y = y;
     }
 
-    /* Ignore spurious contacts during initial 200 ms settle window */
     if (elapsed_ms < 200) {
         st->pressed_btn = 0;
         return 0;
@@ -555,7 +578,7 @@ static int ui_timeout_exit(const MenuConfig *cfg) {
 }
 
 #ifndef HOST_PREVIEW
-/* ---------------- Real Linux FB0 + Backlight + Evdev Touch ---------------- */
+/* ---------------- Backlight & FB0 unblank (enables gslX680 IRQ) ---------------- */
 static void write_sysfs_str(const char *path, const char *val) {
     int fd = open(path, O_WRONLY);
     if (fd >= 0) {
@@ -577,6 +600,11 @@ static int read_sysfs_int(const char *path, int fallback) {
 }
 
 static void ensure_display_awake(void) {
+    /*
+     * CRITICAL on Rockchip RK3126C / gslX680-d708:
+     * Unblanking fb0 BEFORE acquiring DRM master triggers FB_EVENT_BLANK
+     * (FB_BLANK_UNBLANK) -> gsl_ts_late_resume() -> enable_irq().
+     */
     write_sysfs_str("/sys/class/graphics/fb0/blank", "0");
 
     DIR *d = opendir("/sys/class/backlight");
@@ -601,15 +629,317 @@ static void ensure_display_awake(void) {
     closedir(d);
 }
 
+/* ---------------- Pure C99 DRM/KMS backend (/dev/dri/card0) ---------------- */
+static void drm_destroy_buf(int fd, DrmDumbBuf *b) {
+    if (b->map && b->map != MAP_FAILED) {
+        munmap(b->map, (size_t)b->size);
+    }
+    b->map = NULL;
+    if (b->fb_id != 0) {
+        uint32_t id = b->fb_id;
+        ioctl(fd, DRM_IOCTL_MODE_RMFB, &id);
+        b->fb_id = 0;
+    }
+    if (b->handle != 0) {
+        struct drm_mode_destroy_dumb dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.handle = b->handle;
+        ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        b->handle = 0;
+    }
+}
+
+static bool drm_create_buf(int fd, uint32_t w, uint32_t h, DrmDumbBuf *b) {
+    memset(b, 0, sizeof(*b));
+
+    struct drm_mode_create_dumb creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.width  = w;
+    creq.height = h;
+    creq.bpp    = 32;
+    if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
+        fprintf(stderr, "[bootmenu] drm CREATE_DUMB failed: %s\n", strerror(errno));
+        return false;
+    }
+    b->handle = creq.handle;
+    b->pitch  = creq.pitch;
+    b->size   = creq.size;
+
+    struct drm_mode_fb_cmd fb;
+    memset(&fb, 0, sizeof(fb));
+    fb.width  = w;
+    fb.height = h;
+    fb.pitch  = creq.pitch;
+    fb.bpp    = 32;
+    fb.depth  = 24;
+    fb.handle = creq.handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) {
+        fprintf(stderr, "[bootmenu] drm ADDFB failed: %s\n", strerror(errno));
+        drm_destroy_buf(fd, b);
+        return false;
+    }
+    b->fb_id = fb.fb_id;
+
+    struct drm_mode_map_dumb mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.handle = creq.handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        fprintf(stderr, "[bootmenu] drm MAP_DUMB failed: %s\n", strerror(errno));
+        drm_destroy_buf(fd, b);
+        return false;
+    }
+
+    b->map = mmap(NULL, (size_t)creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)mreq.offset);
+    if (b->map == MAP_FAILED) {
+        b->map = NULL;
+        fprintf(stderr, "[bootmenu] drm mmap failed: %s\n", strerror(errno));
+        drm_destroy_buf(fd, b);
+        return false;
+    }
+    memset(b->map, 0, (size_t)creq.size);
+    return true;
+}
+
+static uint32_t drm_find_crtc_for_encoder(int fd, uint32_t enc_id,
+                                          const uint32_t *crtcs, uint32_t num_crtcs) {
+    if (enc_id == 0) return 0;
+    struct drm_mode_get_encoder enc;
+    memset(&enc, 0, sizeof(enc));
+    enc.encoder_id = enc_id;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) < 0) return 0;
+    if (enc.crtc_id != 0) return enc.crtc_id;
+    for (uint32_t i = 0; i < num_crtcs; i++) {
+        if (enc.possible_crtcs & (1u << i)) {
+            return crtcs[i];
+        }
+    }
+    return 0;
+}
+
+static int connector_priority(uint32_t type) {
+    switch (type) {
+    case DRM_MODE_CONNECTOR_LVDS: return 100;
+    case DRM_MODE_CONNECTOR_DSI:  return 95;
+    case DRM_MODE_CONNECTOR_eDP:  return 90;
+    default:                      return 50;
+    }
+}
+
+static bool drm_open(Canvas *c) {
+    memset(c, 0, sizeof(*c));
+    c->fb_fd  = -1;
+    c->drm_fd = -1;
+
+    const char *card_path = "/dev/dri/card0";
+    int fd = open(card_path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "[bootmenu] drm open %s failed: %s\n", card_path, strerror(errno));
+        return false;
+    }
+
+    if (ioctl(fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
+        fprintf(stderr, "[bootmenu] drm SET_MASTER note: %s\n", strerror(errno));
+    }
+
+    struct drm_mode_card_res res;
+    memset(&res, 0, sizeof(res));
+    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+        fprintf(stderr, "[bootmenu] drm GETRESOURCES(1) failed: %s\n", strerror(errno));
+        ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
+        close(fd);
+        return false;
+    }
+
+    if (res.count_connectors == 0 || res.count_crtcs == 0) {
+        fprintf(stderr, "[bootmenu] drm no connectors/crtcs (conn=%u crtc=%u)\n",
+                res.count_connectors, res.count_crtcs);
+        ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
+        close(fd);
+        return false;
+    }
+
+    uint32_t *conns = calloc(res.count_connectors, sizeof(uint32_t));
+    uint32_t *crtcs = calloc(res.count_crtcs, sizeof(uint32_t));
+    uint32_t *encs  = res.count_encoders ? calloc(res.count_encoders, sizeof(uint32_t)) : NULL;
+    uint32_t *fbs   = res.count_fbs ? calloc(res.count_fbs, sizeof(uint32_t)) : NULL;
+    if (!conns || !crtcs) {
+        free(conns); free(crtcs); free(encs); free(fbs);
+        ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
+        close(fd);
+        return false;
+    }
+
+    res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+    res.crtc_id_ptr      = (uint64_t)(uintptr_t)crtcs;
+    res.encoder_id_ptr   = (uint64_t)(uintptr_t)encs;
+    res.fb_id_ptr        = (uint64_t)(uintptr_t)fbs;
+
+    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+        fprintf(stderr, "[bootmenu] drm GETRESOURCES(2) failed: %s\n", strerror(errno));
+        free(conns); free(crtcs); free(encs); free(fbs);
+        ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
+        close(fd);
+        return false;
+    }
+
+    uint32_t best_conn = 0;
+    uint32_t best_crtc = 0;
+    int      best_prio = -1;
+    struct drm_mode_modeinfo best_mode;
+    memset(&best_mode, 0, sizeof(best_mode));
+
+    for (uint32_t i = 0; i < res.count_connectors; i++) {
+        struct drm_mode_get_connector conn;
+        memset(&conn, 0, sizeof(conn));
+        conn.connector_id = conns[i];
+        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) continue;
+        if (conn.connection != 1 || conn.count_modes == 0) continue; /* 1 == DRM_MODE_CONNECTED */
+
+        struct drm_mode_modeinfo *modes = calloc(conn.count_modes, sizeof(*modes));
+        uint32_t *c_encs  = conn.count_encoders ? calloc(conn.count_encoders, sizeof(uint32_t)) : NULL;
+        uint32_t *c_props = conn.count_props ? calloc(conn.count_props, sizeof(uint32_t)) : NULL;
+        uint64_t *c_pvals = conn.count_props ? calloc(conn.count_props, sizeof(uint64_t)) : NULL;
+        if (!modes) {
+            free(c_encs); free(c_props); free(c_pvals);
+            continue;
+        }
+        conn.modes_ptr       = (uint64_t)(uintptr_t)modes;
+        conn.encoders_ptr    = (uint64_t)(uintptr_t)c_encs;
+        conn.props_ptr       = (uint64_t)(uintptr_t)c_props;
+        conn.prop_values_ptr = (uint64_t)(uintptr_t)c_pvals;
+
+        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 && conn.count_modes > 0) {
+            uint32_t crtc_id = drm_find_crtc_for_encoder(fd, conn.encoder_id, crtcs, res.count_crtcs);
+            if (crtc_id == 0 && c_encs) {
+                for (uint32_t e = 0; e < conn.count_encoders && crtc_id == 0; e++) {
+                    crtc_id = drm_find_crtc_for_encoder(fd, c_encs[e], crtcs, res.count_crtcs);
+                }
+            }
+            int prio = connector_priority(conn.connector_type);
+            if (crtc_id != 0 && prio > best_prio) {
+                best_prio = prio;
+                best_conn = conn.connector_id;
+                best_crtc = crtc_id;
+                best_mode = modes[0];
+                for (uint32_t m = 0; m < conn.count_modes; m++) {
+                    if (modes[m].type & DRM_MODE_TYPE_PREFERRED) {
+                        best_mode = modes[m];
+                        break;
+                    }
+                }
+            }
+        }
+        free(modes); free(c_encs); free(c_props); free(c_pvals);
+    }
+
+    free(conns); free(crtcs); free(encs); free(fbs);
+
+    if (best_conn == 0 || best_crtc == 0 || best_mode.hdisplay == 0 || best_mode.vdisplay == 0) {
+        fprintf(stderr, "[bootmenu] drm no connected connector+crtc found\n");
+        ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
+        close(fd);
+        return false;
+    }
+
+    if (!drm_create_buf(fd, best_mode.hdisplay, best_mode.vdisplay, &c->drm_bufs[0]) ||
+        !drm_create_buf(fd, best_mode.hdisplay, best_mode.vdisplay, &c->drm_bufs[1])) {
+        drm_destroy_buf(fd, &c->drm_bufs[0]);
+        drm_destroy_buf(fd, &c->drm_bufs[1]);
+        ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
+        close(fd);
+        return false;
+    }
+
+    c->rgb_buf = calloc((size_t)best_mode.hdisplay * (size_t)best_mode.vdisplay, sizeof(uint32_t));
+    if (!c->rgb_buf) {
+        drm_destroy_buf(fd, &c->drm_bufs[0]);
+        drm_destroy_buf(fd, &c->drm_bufs[1]);
+        ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
+        close(fd);
+        return false;
+    }
+
+    c->use_drm     = true;
+    c->drm_fd      = fd;
+    c->drm_conn_id = best_conn;
+    c->drm_crtc_id = best_crtc;
+    c->drm_mode    = best_mode;
+    c->drm_front   = 0;
+    c->width       = (int)best_mode.hdisplay;
+    c->height      = (int)best_mode.vdisplay;
+    c->bpp         = 32;
+    c->line_length = (int)c->drm_bufs[0].pitch;
+    c->r_off = 16; c->r_len = 8;
+    c->g_off = 8;  c->g_len = 8;
+    c->b_off = 0;  c->b_len = 8;
+
+    fprintf(stderr, "[bootmenu] display=drm %dx%d conn=%u crtc=%u pitch=%u\n",
+            c->width, c->height, c->drm_conn_id, c->drm_crtc_id, c->drm_bufs[0].pitch);
+    return true;
+}
+
+static void drm_flush(Canvas *c) {
+    int idx = c->drm_front ^ 1;
+    DrmDumbBuf *b = &c->drm_bufs[idx];
+    for (int y = 0; y < c->height; y++) {
+        const uint32_t *src = &c->rgb_buf[y * c->width];
+        uint32_t *dst = (uint32_t *)(b->map + (size_t)y * (size_t)b->pitch);
+        for (int x = 0; x < c->width; x++) {
+            dst[x] = 0xFF000000u | (src[x] & 0x00FFFFFFu);
+        }
+    }
+
+    struct drm_mode_crtc crtc;
+    memset(&crtc, 0, sizeof(crtc));
+    crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&c->drm_conn_id;
+    crtc.count_connectors   = 1;
+    crtc.crtc_id            = c->drm_crtc_id;
+    crtc.fb_id              = b->fb_id;
+    crtc.x                  = 0;
+    crtc.y                  = 0;
+    crtc.mode_valid         = 1;
+    crtc.mode               = c->drm_mode;
+
+    if (ioctl(c->drm_fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+        if (!c->drm_setcrtc_warned) {
+            fprintf(stderr, "[bootmenu] drm SETCRTC failed: %s\n", strerror(errno));
+            c->drm_setcrtc_warned = true;
+        }
+    } else {
+        c->drm_front = idx;
+    }
+}
+
+static void drm_close(Canvas *c) {
+    if (c->drm_fd >= 0) {
+        ioctl(c->drm_fd, DRM_IOCTL_DROP_MASTER, 0);
+        drm_destroy_buf(c->drm_fd, &c->drm_bufs[0]);
+        drm_destroy_buf(c->drm_fd, &c->drm_bufs[1]);
+        close(c->drm_fd);
+        c->drm_fd = -1;
+    }
+    if (c->rgb_buf) {
+        free(c->rgb_buf);
+        c->rgb_buf = NULL;
+    }
+    c->use_drm = false;
+}
+
+/* ---------------- Fallback /dev/fb0 backend ---------------- */
 static bool fb_open(Canvas *c) {
     memset(c, 0, sizeof(*c));
-    c->fb_fd = open("/dev/fb0", O_RDWR);
-    if (c->fb_fd < 0) return false;
+    c->drm_fd = -1;
+    c->fb_fd  = open("/dev/fb0", O_RDWR);
+    if (c->fb_fd < 0) {
+        fprintf(stderr, "[bootmenu] fb0 open failed: %s\n", strerror(errno));
+        return false;
+    }
 
     struct fb_var_screeninfo vinfo;
     struct fb_fix_screeninfo finfo;
     if (ioctl(c->fb_fd, FBIOGET_VSCREENINFO, &vinfo) < 0 ||
         ioctl(c->fb_fd, FBIOGET_FSCREENINFO, &finfo) < 0) {
+        fprintf(stderr, "[bootmenu] fb0 ioctl failed: %s\n", strerror(errno));
         close(c->fb_fd);
         c->fb_fd = -1;
         return false;
@@ -670,6 +1000,8 @@ static bool fb_open(Canvas *c) {
         ioctl(c->fb_fd, FBIOPAN_DISPLAY, &vinfo);
     }
 
+    fprintf(stderr, "[bootmenu] display=fb0 %dx%d bpp=%d line=%d\n",
+            c->width, c->height, c->bpp, c->line_length);
     return true;
 }
 
@@ -716,6 +1048,22 @@ static void fb_close(Canvas *c) {
     if (c->fb_fd >= 0) { close(c->fb_fd); c->fb_fd = -1; }
 }
 
+static void display_flush(Canvas *c, uint8_t *row_tmp) {
+    if (c->use_drm) {
+        drm_flush(c);
+    } else {
+        fb_flush(c, row_tmp);
+    }
+}
+
+static void display_close(Canvas *c) {
+    if (c->use_drm) {
+        drm_close(c);
+    } else {
+        fb_close(c);
+    }
+}
+
 /* ---------------- Touchscreen discovery & evdev decoder ---------------- */
 #define TEST_BIT(bit, arr) (((arr)[(bit) / 8] >> ((bit) % 8)) & 1)
 
@@ -729,6 +1077,8 @@ typedef struct {
     bool mt_a_seen_xy;
     bool down;
     int  raw_x, raw_y;
+    char dev_path[512];
+    char dev_name[128];
 } TouchDev;
 
 static bool strcasestr_ascii(const char *hay, const char *needle) {
@@ -744,7 +1094,8 @@ static bool strcasestr_ascii(const char *hay, const char *needle) {
     return false;
 }
 
-static int score_touch_device(int fd, bool *out_use_mt, int *min_x, int *max_x, int *min_y, int *max_y) {
+static int score_touch_device(int fd, bool *out_use_mt, int *min_x, int *max_x,
+                              int *min_y, int *max_y, char *name_out, size_t name_sz) {
     char name[128] = {0};
     ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
 
@@ -777,6 +1128,7 @@ static int score_touch_device(int fd, bool *out_use_mt, int *min_x, int *max_x, 
     }
     *min_x = ax.minimum; *max_x = ax.maximum;
     *min_y = ay.minimum; *max_y = ay.maximum;
+    snprintf(name_out, name_sz, "%s", name);
 
     int score = has_mt ? 50 : 20;
     if (strcasestr_ascii(name, "gsl")) score += 100;
@@ -796,7 +1148,8 @@ static void scan_touch_dir(const char *dirpath, TouchDev *best, int *best_score)
         if (fd < 0) continue;
         bool use_mt = false;
         int mnx = 0, mxx = 0, mny = 0, mxy = 0;
-        int sc = score_touch_device(fd, &use_mt, &mnx, &mxx, &mny, &mxy);
+        char nm[128] = {0};
+        int sc = score_touch_device(fd, &use_mt, &mnx, &mxx, &mny, &mxy, nm, sizeof(nm));
         if (sc > *best_score) {
             if (best->fd >= 0) close(best->fd);
             best->fd     = fd;
@@ -805,6 +1158,8 @@ static void scan_touch_dir(const char *dirpath, TouchDev *best, int *best_score)
             best->max_x  = mxx;
             best->min_y  = mny;
             best->max_y  = mxy;
+            snprintf(best->dev_path, sizeof(best->dev_path), "%s", path);
+            snprintf(best->dev_name, sizeof(best->dev_name), "%s", nm);
             *best_score  = sc;
         } else {
             close(fd);
@@ -820,6 +1175,13 @@ static void touch_open(TouchDev *td) {
     scan_touch_dir("/dev/input", td, &best_score);
     if (td->fd < 0) {
         scan_touch_dir("/dev", td, &best_score);
+    }
+    if (td->fd >= 0) {
+        fprintf(stderr, "[bootmenu] touch=%s name=\"%s\" mt=%d x=[%d..%d] y=[%d..%d]\n",
+                td->dev_path, td->dev_name, td->use_mt ? 1 : 0,
+                td->min_x, td->max_x, td->min_y, td->max_y);
+    } else {
+        fprintf(stderr, "[bootmenu] touch=none\n");
     }
 }
 
@@ -894,17 +1256,27 @@ static long long now_ms(void) {
 }
 
 static int run_live_menu(const MenuConfig *cfg) {
+    /* Step A: unblank fb0 & wake backlight BEFORE acquiring DRM master */
     ensure_display_awake();
 
+    /* Step B: try DRM/KMS (/dev/dri/card0) first, fall back to /dev/fb0 */
     Canvas c;
-    if (!fb_open(&c)) {
-        return ui_timeout_exit(cfg);
+    if (!drm_open(&c)) {
+        fprintf(stderr, "[bootmenu] drm unavailable, falling back to /dev/fb0\n");
+        if (!fb_open(&c)) {
+            int rc = ui_timeout_exit(cfg);
+            fprintf(stderr, "[bootmenu] display=none exit=%d\n", rc);
+            return rc;
+        }
     }
 
-    uint8_t *row_tmp = malloc((size_t)c.width * 4);
-    if (!row_tmp) {
-        fb_close(&c);
-        return ui_timeout_exit(cfg);
+    uint8_t *row_tmp = NULL;
+    if (!c.use_drm) {
+        row_tmp = malloc((size_t)c.width * 4);
+        if (!row_tmp) {
+            display_close(&c);
+            return ui_timeout_exit(cfg);
+        }
     }
 
     TouchDev td;
@@ -931,7 +1303,7 @@ static int run_live_menu(const MenuConfig *cfg) {
         } else {
             render_main_menu(&c, cfg, &layout, rem_ms, total_ms, ui.pressed_btn);
         }
-        fb_flush(&c, row_tmp);
+        display_flush(&c, row_tmp);
 
         struct pollfd pfd;
         int nfds = 0;
@@ -958,9 +1330,11 @@ static int run_live_menu(const MenuConfig *cfg) {
         }
     }
 
+    /* Step C: release DRM master & clean up all display/input resources */
     touch_close(&td);
     free(row_tmp);
-    fb_close(&c);
+    display_close(&c);
+    fprintf(stderr, "[bootmenu] exit=%d\n", exit_code);
     return exit_code;
 }
 #endif /* !HOST_PREVIEW */
