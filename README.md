@@ -1,5 +1,10 @@
 # Arranque híbrido Linux/Android para Lanix Ilium Pad E7 (v2.1)
 
+> ⚠️ **Requisito previo y descargo de responsabilidad**
+>
+> - **Bootloader desbloqueado:** para flashear imágenes de arranque (`boot`) o recuperación (`recovery`) necesitas tener el **bootloader desbloqueado** (o acceso de flasheo en modo Loader/Maskrom) y un respaldo previo de tus particiones originales.
+> - **Descargo de responsabilidad:** este proyecto se entrega tal cual, con fines experimentales y educativos. **No nos hacemos responsables** de *hardbricks*, tarjetas microSD muertas, corrupción de archivos, particiones perdidas, pérdida de datos, dispositivos explosivos, guerras termonucleares ni de que te quedes sin alarma para ir al trabajo. Si decides usarlo, lo haces **bajo tu propio riesgo**.
+
 Imagen de arranque **híbrida con menú táctil estilo GRUB** para la **Lanix Ilium Pad E7** (Rockchip RK3126C, Android 8.1 Go, pantalla LVDS 1024×600, táctil `gslX680-d708`).
 
 Al encender la tablet, muestra un menú táctil nativo (`/bin/bootmenu`, escrito en C puro sobre **DRM/KMS `/dev/dri/card0`** igual que TWRP v4, con respaldo `/dev/fb0`) con una cuenta regresiva de **5 segundos** para elegir entre **Linux** o **Android**, sin reflashear.
